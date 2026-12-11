@@ -381,40 +381,54 @@ public class NativeGroup : NativeObject, IH5Group
         string name,
         H5LinkAccess linkAccess)
     {
-        /* cached data */
-        if (_scratchPad is not null)
+        // The object header is authoritative: a group is new-style when it carries a LinkInfoMessage
+        // and old-style when it carries a SymbolTableMessage. The scratch pad inherited from the
+        // parent's symbol table entry is only a cache for an old-style group and can be stale, so it
+        // must not take precedence over the header. A group converted by another writer may still be
+        // referenced with its old scratch pad while its header already carries a LinkInfoMessage
+        // (PureHDF #205); trusting the stale symbol table then hides every link added since.
+        var header = await GetHeader().ConfigureAwait(false);
+        var linkInfoMessages = header.GetMessages<LinkInfoMessage>();
+
+        if (linkInfoMessages.Any())
         {
-            /* According to the source code, scratch pad and symbol table message
-             * are either both present or both absent and both point to the same
-             * addresses.
-             *
-             * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L644-L649
-             * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L698-L703
-             *
-             * This suggests that the image in PureHDF/issues/25 is missing due to
-             * an invalid file.
-             */
-            var localHeap = await _scratchPad.GetLocalHeap(context).ConfigureAwait(false);
+            if (linkInfoMessages.Count() != 1)
+                throw new Exception("There may be only a single link info message.");
 
-            var (success, userData) = await (await _scratchPad.GetBTree1(context, DecodeGroupKey).ConfigureAwait(false))
-                .TryFindUserData<BTree1SymbolTableUserData>(
-                    context,
-                    DecodeGroupKey,
-                    (leftKey, rightKey) => NodeCompare3(localHeap, name, leftKey, rightKey),
-                    (address, _) => NodeFound(context, localHeap, name, address))
-                .ConfigureAwait(false);
+            var lmessage = linkInfoMessages.First();
 
-            if (success)
+            /* New (1.8) indexed format (in combination with Group Info Message)
+             * IV.A.2.c. The Link Info Message
+             * Optional; may not be repeated. */
+            if (!context.Superblock.IsUndefinedAddress(lmessage.BTree2NameIndexAddress))
             {
-                var namedReference = await GetObjectReferencesForSymbolTableEntry(context, localHeap, userData.SymbolTableEntry, linkAccess).ConfigureAwait(false);
-                return (true, namedReference);
+                var (found, linkMessage) = await TryGetLinkMessageFromLinkInfoMessage(context, lmessage, name).ConfigureAwait(false);
+
+                if (found)
+                {
+                    var namedReference = await GetObjectReference(context, linkMessage!, linkAccess).ConfigureAwait(false);
+                    return (true, namedReference);
+                }
+            }
+            /* New (1.8) compact format
+             * IV.A.2.g. The Link Message
+             * A group is storing its links compactly when the fractal heap address
+             * in the Link Info Message is set to the "undefined address" value. */
+            else
+            {
+                var linkMessage = header
+                    .GetMessages<LinkMessage>()
+                    .FirstOrDefault(message => message.LinkName == name);
+
+                if (linkMessage is not null)
+                {
+                    var namedReference = await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
+                    return (true, namedReference);
+                }
             }
         }
         else
         {
-            // Awaited once so that every `Header` read below is a cached field read - see
-            // NativeObject.GetHeader.
-            var header = await GetHeader().ConfigureAwait(false);
             var symbolTableHeaderMessages = header.GetMessages<SymbolTableMessage>();
 
             if (symbolTableHeaderMessages.Any())
@@ -443,51 +457,39 @@ public class NativeGroup : NativeObject, IH5Group
                     return (true, namedReference);
                 }
             }
+            /* Fall back to the parent symbol table entry's scratch pad only when the header names no
+             * link storage at all. Such a file is not valid, but the cache still describes it. */
+            else if (_scratchPad is not null)
+            {
+                /* According to the source code, scratch pad and symbol table message
+                 * are either both present or both absent and both point to the same
+                 * addresses.
+                 *
+                 * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L644-L649
+                 * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L698-L703
+                 *
+                 * This suggests that the image in PureHDF/issues/25 is missing due to
+                 * an invalid file.
+                 */
+                var localHeap = await _scratchPad.GetLocalHeap(context).ConfigureAwait(false);
+
+                var (success, userData) = await (await _scratchPad.GetBTree1(context, DecodeGroupKey).ConfigureAwait(false))
+                    .TryFindUserData<BTree1SymbolTableUserData>(
+                        context,
+                        DecodeGroupKey,
+                        (leftKey, rightKey) => NodeCompare3(localHeap, name, leftKey, rightKey),
+                        (address, _) => NodeFound(context, localHeap, name, address))
+                    .ConfigureAwait(false);
+
+                if (success)
+                {
+                    var namedReference = await GetObjectReferencesForSymbolTableEntry(context, localHeap, userData.SymbolTableEntry, linkAccess).ConfigureAwait(false);
+                    return (true, namedReference);
+                }
+            }
             else
             {
-                var linkInfoMessages = header.GetMessages<LinkInfoMessage>();
-
-                if (linkInfoMessages.Any())
-                {
-                    if (linkInfoMessages.Count() != 1)
-                        throw new Exception("There may be only a single link info message.");
-
-                    var lmessage = linkInfoMessages.First();
-
-                    /* New (1.8) indexed format (in combination with Group Info Message)
-                     * IV.A.2.c. The Link Info Message
-                     * Optional; may not be repeated. */
-                    if (!context.Superblock.IsUndefinedAddress(lmessage.BTree2NameIndexAddress))
-                    {
-                        var (found, linkMessage) = await TryGetLinkMessageFromLinkInfoMessage(context, lmessage, name).ConfigureAwait(false);
-
-                        if (found)
-                        {
-                            var namedReference = await GetObjectReference(context, linkMessage!, linkAccess).ConfigureAwait(false);
-                            return (true, namedReference);
-                        }
-                    }
-                    /* New (1.8) compact format
-                     * IV.A.2.g. The Link Message
-                     * A group is storing its links compactly when the fractal heap address
-                     * in the Link Info Message is set to the "undefined address" value. */
-                    else
-                    {
-                        var linkMessage = header
-                            .GetMessages<LinkMessage>()
-                            .FirstOrDefault(message => message.LinkName == name);
-
-                        if (linkMessage is not null)
-                        {
-                            var namedReference = await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
-                            return (true, namedReference);
-                        }
-                    }
-                }
-                else
-                {
-                    throw new Exception("No link information found in object header.");
-                }
+                throw new Exception("No link information found in object header.");
             }
         }
 
@@ -574,38 +576,53 @@ public class NativeGroup : NativeObject, IH5Group
         // https://support.hdfgroup.org/HDF5/doc/RM/RM_H5G.html
         // section "Group implementations in HDF5"
 
-        /* cached data */
-        if (_scratchPad is not null)
-        {
-            /* According to the source code, scratch pad and symbol table message
-             * are either both present or both absent and both point to the same
-             * addresses.
-             *
-             * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L644-L649
-             * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L698-L703
-             *
-             * This suggests that the image in PureHDF/issues/25 is missing due to
-             * an invalid file.
-             */
-            var localHeap = await _scratchPad.GetLocalHeap(context).ConfigureAwait(false);
-            var btree1 = await _scratchPad.GetBTree1(context, DecodeGroupKey).ConfigureAwait(false);
+        // The object header is authoritative: a group is new-style when it carries a LinkInfoMessage
+        // and old-style when it carries a SymbolTableMessage. The scratch pad inherited from the
+        // parent's symbol table entry is only a cache for an old-style group and can be stale, so it
+        // must not take precedence over the header. A group converted by another writer may still be
+        // referenced with its old scratch pad while its header already carries a LinkInfoMessage
+        // (PureHDF #205); trusting the stale symbol table then hides every link added since.
+        var header = await GetHeader().ConfigureAwait(false);
+        var linkInfoMessages = header.GetMessages<LinkInfoMessage>();
 
-            await foreach (var node in EnumerateSymbolTableNodes(context, btree1))
+        if (linkInfoMessages.Any())
+        {
+            if (linkInfoMessages.Count() != 1)
+                throw new Exception("There may be only a single link info message.");
+
+            var lmessage = linkInfoMessages.First();
+
+            /* New (1.8) indexed format (in combination with Group Info Message)
+             * IV.A.2.c. The Link Info Message
+             * Optional; may not be repeated. */
+            if (!context.Superblock.IsUndefinedAddress(lmessage.BTree2NameIndexAddress))
             {
-                foreach (var entry in node.GroupEntries)
+                // build links
+                await foreach (var linkMessage in EnumerateLinkMessagesFromLinkInfoMessage(context, lmessage))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    yield return await GetObjectReferencesForSymbolTableEntry(context, localHeap, entry, linkAccess).ConfigureAwait(false);
+                    yield return await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
+                }
+            }
+
+            /* New (1.8) compact format
+             * IV.A.2.g. The Link Message
+             * A group is storing its links compactly when the fractal heap address
+             * in the Link Info Message is set to the "undefined address" value. */
+            else
+            {
+                // build links
+                foreach (var linkMessage in header.GetMessages<LinkMessage>())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    yield return await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
                 }
             }
         }
         else
         {
-            // Awaited here rather than at the top of the method, because the scratch-pad branch above
-            // resolves its links without ever touching the object header and must not be made to
-            // decode one.
-            var header = await GetHeader().ConfigureAwait(false);
             var symbolTableHeaderMessages = header.GetMessages<SymbolTableMessage>();
 
             if (symbolTableHeaderMessages.Any())
@@ -631,51 +648,36 @@ public class NativeGroup : NativeObject, IH5Group
                     }
                 }
             }
+            /* Fall back to the parent symbol table entry's scratch pad only when the header names no
+             * link storage at all. Such a file is not valid, but the cache still describes it. */
+            else if (_scratchPad is not null)
+            {
+                /* According to the source code, scratch pad and symbol table message
+                 * are either both present or both absent and both point to the same
+                 * addresses.
+                 *
+                 * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L644-L649
+                 * https://github.com/HDFGroup/hdf5/blob/55f4cc0caa69d65c505e926fb7b2568ab1a76c58/src/H5Gtest.c#L698-L703
+                 *
+                 * This suggests that the image in PureHDF/issues/25 is missing due to
+                 * an invalid file.
+                 */
+                var localHeap = await _scratchPad.GetLocalHeap(context).ConfigureAwait(false);
+                var btree1 = await _scratchPad.GetBTree1(context, DecodeGroupKey).ConfigureAwait(false);
 
+                await foreach (var node in EnumerateSymbolTableNodes(context, btree1))
+                {
+                    foreach (var entry in node.GroupEntries)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        yield return await GetObjectReferencesForSymbolTableEntry(context, localHeap, entry, linkAccess).ConfigureAwait(false);
+                    }
+                }
+            }
             else
             {
-                var linkInfoMessages = header.GetMessages<LinkInfoMessage>();
-
-                if (linkInfoMessages.Any())
-                {
-                    if (linkInfoMessages.Count() != 1)
-                        throw new Exception("There may be only a single link info message.");
-
-                    var lmessage = linkInfoMessages.First();
-
-                    /* New (1.8) indexed format (in combination with Group Info Message)
-                     * IV.A.2.c. The Link Info Message
-                     * Optional; may not be repeated. */
-                    if (!context.Superblock.IsUndefinedAddress(lmessage.BTree2NameIndexAddress))
-                    {
-                        // build links
-                        await foreach (var linkMessage in EnumerateLinkMessagesFromLinkInfoMessage(context, lmessage))
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-
-                            yield return await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
-                        }
-                    }
-
-                    /* New (1.8) compact format
-                     * IV.A.2.g. The Link Message
-                     * A group is storing its links compactly when the fractal heap address
-                     * in the Link Info Message is set to the "undefined address" value. */
-                    else
-                    {
-                        // build links
-                        foreach (var linkMessage in header.GetMessages<LinkMessage>())
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-
-                            yield return await GetObjectReference(context, linkMessage, linkAccess).ConfigureAwait(false);
-                        }
-                    }
-                }
-                else
-                {
-                    throw new Exception("No link information found in object header.");
-                }
+                throw new Exception("No link information found in object header.");
             }
         }
     }

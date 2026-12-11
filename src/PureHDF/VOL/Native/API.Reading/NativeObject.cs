@@ -102,9 +102,13 @@ public abstract class NativeObject : IH5Object
     {
         using var scope = new NativeOperationScope(Context);
 
-        scope.Context.Driver.SeekRelativeToBaseAddress((long)Reference.Value);
-
-        var header = await ObjectHeader.Construct(scope.Context).ConfigureAwait(false);
+        // Keyed by address, like the other structural decodes. A path walk re-dereferences an
+        // intermediate group on every call, so without this cache the object header of a group whose
+        // reference carries a scratch pad would be decoded once per step - even though the scratch
+        // pad itself is not enough to answer whether the header also carries a LinkInfoMessage.
+        var header = await NativeCache
+            .GetStructure(scope.Context, Reference.Value, static context => ObjectHeader.Construct(context))
+            .ConfigureAwait(false);
 
         Volatile.Write(ref _header, header);
 

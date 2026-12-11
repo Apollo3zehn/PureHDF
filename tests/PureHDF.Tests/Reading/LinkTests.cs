@@ -102,6 +102,33 @@ public class LinkTests
     }
 
     [Fact]
+    public void CanEnumerateLinksWhenSymbolTableScratchPadIsStale()
+    {
+        // Arrange
+        // The file contains a new-style group "g": its object header carries a LinkInfoMessage with
+        // the links a, b and c. Its entry in the root group's symbol table still carries the
+        // old-style scratch pad of the "old" group (whose only link is "stale"). The object header is
+        // authoritative, so the stale scratch pad must not hide a, b and c. See PureHDF/issues/205.
+        var filePath = "TestFiles/stale_group_scratch_pad.h5";
+
+        // Act
+        using var root = H5File.OpenRead(filePath);
+        var group = root.Group("g");
+
+        // Assert
+        Assert.Equal(
+            ["a", "b", "c"],
+            group.Children().Select(child => child.Name).OrderBy(name => name));
+        Assert.True(group.LinkExists("a"));
+        Assert.False(group.LinkExists("stale"));
+
+        // The old-style group still reads its own link through its symbol table.
+        Assert.Equal(
+            ["stale"],
+            root.Group("old").Children().Select(child => child.Name));
+    }
+
+    [Fact]
     public async Task CanOpenDataset_DataLayoutMessage12()
     {
         /* We use a simple binary file which encodes a data layout message because 
