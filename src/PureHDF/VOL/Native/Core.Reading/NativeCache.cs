@@ -57,7 +57,9 @@ internal static class NativeCache
     // The cached values must be immutable or internally thread-safe, since concurrent operations on
     // one file share them. That is a real obligation on the value types, not an assumption: LocalHeap
     // is immutable, and the b-tree/fractal-heap headers hold their own ConcurrentDictionary node
-    // caches whose contents are immutable records.
+    // caches whose contents are immutable records. ObjectHeader's only mutable state is its lazily
+    // determined ObjectType, which is computed idempotently from the already-decoded messages, so a
+    // raced first read is harmless.
     private static readonly ConcurrentDictionary<NativeCacheToken, ConcurrentDictionary<(Type, ulong), object>> _structureMap;
 
     /// <summary>
