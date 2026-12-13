@@ -50,6 +50,7 @@ namespace PureHDF;
 ///         it cannot overflow.
 ///     </para>
 /// </param>
+/// <param name="SuperblockVersion">The HDF5 superblock version to write (2 or 3). Version 3 is what HDF5 1.10 and newer emit and is the default. Version 2 is what HDF5 1.8 emits; some third-party readers - notably netCDF-Java, which Panoply is built on - reject anything newer with "Unknown superblock version= 3", even for files produced by netCDF-C itself.</param>
 public record H5WriteOptions(
     int DefaultStringLength = default,
     int MinimumGlobalHeapCollectionSize = 4096,
@@ -66,5 +67,6 @@ public record H5WriteOptions(
     Func<PropertyInfo, int?>? PropertyStringLengthMapper = default,
     List<H5Filter>? Filters = default,
     H5AttributeStringLength AttributeStringLength = H5AttributeStringLength.Measured,
-    H5StringOverflow StringOverflow = H5StringOverflow.Truncate
+    H5StringOverflow StringOverflow = H5StringOverflow.Truncate,
+    byte SuperblockVersion = 3
 );
