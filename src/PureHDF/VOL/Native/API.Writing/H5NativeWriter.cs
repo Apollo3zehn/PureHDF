@@ -69,7 +69,7 @@ public partial class H5NativeWriter : IDisposable
 
                 var superblock = new Superblock23(
                     Driver: default!,
-                    Version: 3,
+                    Version: Context.WriteOptions.SuperblockVersion,
                     FileConsistencyFlags: default,
                     BaseAddress: Context.Driver.BaseAddress,
                     ExtensionAddress: Superblock.UndefinedAddress,
